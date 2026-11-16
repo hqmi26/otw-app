@@ -124,6 +124,47 @@ Testing notes:
 - The emulator's voice takes up to 9 seconds to say its first line. The phone
   starts in under a second.
 
+## Android Auto (car screen)
+
+Started on 16 Nov 2026. So far the car screen shows OTW's map with Google's
+navigation layout over it; trips, search and the turn card come next.
+
+| Piece | What it does |
+|---|---|
+| `android/.../car/OtwCarAppService.java` | Where Android Auto finds OTW, as a navigation app. Test builds accept any host; release builds only Google's |
+| `android/.../car/OtwCarSession.java` | OTW on one car screen; passes day and night to the map |
+| `android/.../car/MapScreen.java` | Google's navigation layout. Only an "OTW" button for now |
+| `android/.../car/CarMapSurface.java` | Draws the map: a hidden WebView shows `src/carMap.ts` on the car's surface and moves it with GPS |
+| `src/carMap.ts` | The car's map page (`index.html?car`): the same GrabMaps map, Night drive at night, logs `[car-fps]` |
+| `res/xml/automotive_app_desc.xml` | Tells Android Auto the car screen uses Google's templates |
+
+**Map choice (stage 4 test, 16 Nov).** OTW's web map was tried first, to keep one
+map for phone and car. On a OnePlus 15 through Google's Desktop Head Unit it held
+60 frames a second while driving, with turns and at 108 km/h, at 800×400 and at
+full HD (1816×1056); the slowest frame was 17 ms. Night switched to Night drive.
+So the car keeps the web map; MapLibre's native map is only needed if a slower
+phone can't keep up. Not yet tried on a cheaper phone or a real car.
+
+**Testing on the PC.** Google's Desktop Head Unit 2.1 is in
+`%LOCALAPPDATA%\Android\Sdk\extras\google\auto`. It needs a real phone (the
+emulator's Android Auto is a placeholder): Android Auto developer mode,
+Unknown sources on, and ⋮ → Start head unit server. Then:
+
+```bash
+adb forward tcp:5277 tcp:5277
+```
+
+and run `desktop-head-unit.exe` (add `-c config/default_1080p.ini` for a full HD
+screen). Keep its console open; typing `night`, `day`, `tap x y` or
+`screenshot <file>` there drives it. The car's map page shows up for Chrome
+DevTools in the app's WebView list.
+
+**For the next stage.** The car map follows its own GPS listener, so a test that
+moves the map must pause that first. It should follow the drive instead
+(`useDrive`/`tripSummary`), draw the route and the phone's car look (the green
+triangle is hard to see at night), and size labels for big car screens. The
+trip must also keep running when the phone isn't on its drive screen.
+
 ## Next jobs
 
 1. **A real drive.** Voice timing, the screen going off mid-trip, a phone call

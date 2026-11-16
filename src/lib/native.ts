@@ -11,7 +11,13 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 
 export const isNativeApp = Capacitor.isNativePlatform();
 
-export const SERVER_URL: string = isNativeApp
+/**
+ * The Android Auto car screen's map (android/.../car/CarMapSurface.java). It's a
+ * second page inside the app, with no Capacitor of its own, so it's told by its address.
+ */
+export const isCarScreen = new URLSearchParams(window.location.search).has('car');
+
+export const SERVER_URL: string = isNativeApp || isCarScreen
   ? (import.meta.env.VITE_SERVER_URL ?? 'https://otw-app-eoz.pages.dev')
   : window.location.origin;
 
@@ -52,7 +58,7 @@ export const OtwGoogle = registerPlugin<{
   signIn(ask: { clientId: string; nonce: string }): Promise<{ credential: string }>;
 }>('OtwGoogle');
 
-if (isNativeApp) {
+if (isNativeApp || isCarScreen) {
   // Sends the app's /api calls to the server, so the code making them stays the same as on the website.
   const realFetch = window.fetch.bind(window);
   window.fetch = (input, init) => {
@@ -61,7 +67,9 @@ if (isNativeApp) {
     const url = `${SERVER_URL}${asked.pathname}${asked.search}`;
     return realFetch(input instanceof Request ? new Request(url, input) : url, init);
   };
+}
 
+if (isNativeApp) {
   // The phone's Back steps through OTW's screens, as it does in Chrome, and leaves from the first one.
   App.addListener('backButton', ({ canGoBack }) => {
     if (canGoBack) window.history.back();
