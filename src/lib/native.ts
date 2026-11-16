@@ -37,6 +37,8 @@ export const OtwDrive = registerPlugin<{
   stopSpeaking(): Promise<void>;
   /** Shows the trip notification and starts sending `fix` events. */
   startTrip(notice: { title: string; text: string }): Promise<void>;
+  /** Changes the trip notification's words, e.g. to the next turn. Does nothing when no trip is running. */
+  updateTrip(notice: { title: string; text: string }): Promise<void>;
   stopTrip(): Promise<void>;
   addListener(event: 'fix', heard: (fix: NativeFix) => void): Promise<PluginListenerHandle>;
 }>('OtwDrive');

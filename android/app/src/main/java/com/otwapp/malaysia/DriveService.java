@@ -40,13 +40,32 @@ public class DriveService extends Service implements LocationListener {
     /** A trip left running by mistake stops holding the phone awake after this long. */
     private static final long AWAKE_LIMIT_MS = 6 * 60 * 60 * 1000L;
 
-    private static volatile boolean running;
+    private static volatile DriveService current;
+    /** The latest words asked for. The first can arrive before Android has started the service. */
+    private static volatile String latestTitle;
+    private static volatile String latestText;
 
     private PowerManager.WakeLock awake;
     private boolean listening;
 
     static boolean isRunning() {
-        return running;
+        return current != null;
+    }
+
+    /** A new trip: words left from the last one are dropped. */
+    static void forgetWords() {
+        latestTitle = null;
+        latestText = null;
+    }
+
+    /** Changes the notification's words, e.g. to the next turn. Does nothing when no trip is running. */
+    static void update(String title, String text) {
+        latestTitle = title;
+        latestText = text;
+        DriveService service = current;
+        if (service == null) return;
+        NotificationManager manager = (NotificationManager) service.getSystemService(Context.NOTIFICATION_SERVICE);
+        manager.notify(NOTIFICATION_ID, service.notification(title, text));
     }
 
     @Override
@@ -56,8 +75,8 @@ public class DriveService extends Service implements LocationListener {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String title = intent != null ? intent.getStringExtra(EXTRA_TITLE) : null;
-        String text = intent != null ? intent.getStringExtra(EXTRA_TEXT) : null;
+        String title = latestTitle != null ? latestTitle : intent != null ? intent.getStringExtra(EXTRA_TITLE) : null;
+        String text = latestTitle != null ? latestText : intent != null ? intent.getStringExtra(EXTRA_TEXT) : null;
         try {
             int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0;
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(title, text), type);
@@ -67,7 +86,7 @@ public class DriveService extends Service implements LocationListener {
             stopSelf();
             return START_NOT_STICKY;
         }
-        running = true;
+        current = this;
         stayAwake();
         listen();
         Log.i(TAG, "trip service started");
@@ -76,7 +95,9 @@ public class DriveService extends Service implements LocationListener {
 
     @Override
     public void onDestroy() {
-        running = false;
+        current = null;
+        latestTitle = null;
+        latestText = null;
         if (listening) ((LocationManager) getSystemService(Context.LOCATION_SERVICE)).removeUpdates(this);
         listening = false;
         if (awake != null && awake.isHeld()) awake.release();

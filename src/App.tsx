@@ -31,10 +31,9 @@ import {
   distance,
   formatClock,
   formatDuration,
-  snapToLine,
   type LngLat,
 } from './lib/geo';
-import { aheadPhrase, hazardPhrase, instruction, nextAction, PHRASES, worthSaying, type Lang } from './lib/instructions';
+import { PHRASES, type Lang } from './lib/instructions';
 import { rushHourFactor } from './lib/eta';
 import { DEFAULT_CAR, isCarLook, type CarLook } from './lib/car';
 import { canKeep, keepPlace } from './lib/grab';
@@ -53,7 +52,6 @@ import {
 import { accountApi, inviteCodeFromPath, memberColor, peopleInView, type Group, type GroupMember } from './lib/groups';
 import { speak, stopSpeaking } from './lib/voice';
 import { keepScreenOn, letScreenSleep } from './lib/keepAwake';
-import { isNativeApp, OtwDrive } from './lib/native';
 import { countOpen, countTrip } from './lib/visits';
 import { useGeolocation } from './hooks/useGeolocation';
 import { useArea, useGroups, useGroupSharing } from './hooks/useGroups';
@@ -63,7 +61,7 @@ import { useRecents } from './hooks/useRecents';
 import { useGeoStatus } from './hooks/useGeoStatus';
 import { useStored } from './hooks/useStored';
 import { usePresence } from './hooks/usePresence';
-import { useNavProgress, useSimulatedDrive } from './hooks/useNavigation';
+import { useDrive } from './hooks/useDrive';
 import { requestCompassPermission, useCompass } from './hooks/useCompass';
 
 type Screen =
@@ -96,13 +94,6 @@ const FORCE_SIM = new URLSearchParams(window.location.search).has('sim');
 const DEMO_START: LngLat = [116.0762, 5.9836]; // Kota Kinabalu city centre
 const DEMO_SPEEDS = [1, 4, 10];
 
-/** A report this close to the route counts as on it. */
-const HAZARD_ON_ROUTE_M = 40;
-/** How far ahead a hazard on the route is shown, and how far ahead it's said out loud. */
-const HAZARD_SHOW_M = 1500;
-const HAZARD_SPEAK_M = 600;
-/** Closer than this to the stop (e.g. parked at the school gate) counts as having reached it. */
-const AT_STOP_M = 150;
 /** The whole-route view goes back to following the car after this long. */
 const OVERVIEW_MS = 15_000;
 
@@ -231,10 +222,8 @@ export default function App() {
   const [routes, setRoutes] = useState<Route[] | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
   const [selected, setSelected] = useState(0);
-  const [activeRoute, setActiveRoute] = useState<Route | null>(null);
   const [recenterKey, setRecenterKey] = useState(0);
   const [muted, setMuted] = useState(false);
-  const [rerouting, setRerouting] = useState(false);
   const [demoSpeedIdx, setDemoSpeedIdx] = useState(0);
   const [searchPurpose, setSearchPurpose] = useState<SearchPurpose>('go');
   const [placeToSave, setPlaceToSave] = useState<Place | null>(null);
@@ -281,7 +270,7 @@ export default function App() {
       setDestination(null);
       setStop(null);
       setRoutes(null);
-      setActiveRoute(null);
+      drive.clear();
       setShareLive(false);
       setShareWith([]);
       stopSpeaking();
@@ -382,17 +371,9 @@ export default function App() {
     void requestCompassPermission(); // iPhone only asks inside a tap
     keepScreenOn();
     if (realPos && !FORCE_SIM) countTrip(); // demo drives aren't real trips
-    const route = routes[selected];
-    spoken.current.clear();
-    pace.current = null;
     tripFinished.current = false;
-    tripRush.current = route.traffic ? 1 : rushHourFactor(new Date());
-    setActiveRoute(route);
     go('nav');
-    if (!muted) {
-      const first = route.steps[0] ? ` ${instruction(route.steps[0], lang)}.` : '';
-      speak(`${PHRASES.start[lang]}${first}`, lang);
-    }
+    drive.start(routes[selected]);
   };
 
   const endTrip = () => {
@@ -454,194 +435,6 @@ export default function App() {
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
   };
 
-  // --- Where the car is while navigating ---
-  const simulate = base === 'nav' && (FORCE_SIM || !realPos);
-  const sim = useSimulatedDrive(activeRoute, simulate, DEMO_SPEEDS[demoSpeedIdx]);
-
-  // Direction of travel from GPS. Ignores the few-metre wobble GPS has when
-  // standing still (indoors it can jump around and spin the map).
-  const lastPos = useRef<LngLat | null>(null);
-  const lastMovedAt = useRef(0);
-  const [courseHeading, setCourseHeading] = useState<number | null>(null);
-  const accuracy = geo.fix?.accuracy ?? Infinity;
-  useEffect(() => {
-    if (!realPos || accuracy > 30) return;
-    const prev = lastPos.current;
-    if (!prev) {
-      lastPos.current = realPos;
-    } else if (distance(prev, realPos) > 12) {
-      setCourseHeading(bearing(prev, realPos));
-      lastPos.current = realPos;
-      lastMovedAt.current = Date.now();
-    }
-  }, [realPos, accuracy]);
-  const gpsHeading = geo.fix?.heading != null && (geo.fix.speed ?? 0) > 2 ? geo.fix.heading : courseHeading;
-  // Driving speed (≈9 km/h+), or GPS has seen us travel in the last few seconds.
-  const driving = simulate || (geo.fix?.speed ?? 0) > 2.5 || Date.now() - lastMovedAt.current < 5000;
-
-  // The phone's compass, for when we're standing still: turn the phone and the
-  // arrow and map turn with it. While driving it's ignored (compasses are
-  // unreliable inside a car), and the road/GPS direction is used instead.
-  const compass = useCompass(phase === 'app' && !simulate);
-
-  const navPos = simulate ? (sim?.coord ?? null) : realPos;
-  const progress = useNavProgress(base === 'nav' ? activeRoute : null, navPos);
-  // Near the route: draw the car on the road and point the map along it.
-  const shownNavPos = progress?.onRoad?.coord ?? navPos;
-  const travelHeading = progress?.onRoad?.heading ?? (simulate ? (sim?.heading ?? null) : gpsHeading);
-  const navHeading = driving ? travelHeading : (compass ?? travelHeading);
-
-  // The stop counts as done once the route's "stop" turn is behind the car.
-  const stopPassed =
-    base === 'nav' &&
-    activeRoute != null &&
-    progress != null &&
-    !activeRoute.steps.some((s, i) => s.type === 'stop' && i >= progress.stepIndex);
-  const shownStop = stopPassed ? null : stop;
-
-  // The camera follows the car until the user drags the map to look around.
-  const [following, setFollowing] = useState(true);
-  useEffect(() => {
-    if (base === 'nav') setFollowing(true);
-  }, [base]);
-
-  // "Whole route" button: zoom out to the rest of the trip, then back to the car
-  // by itself, unless the user starts moving the map around.
-  const [overview, setOverview] = useState<{ coords: LngLat[]; key: number } | null>(null);
-  const showOverview = () => {
-    if (!activeRoute || !routeCum) return;
-    const covered = progress?.covered ?? 0;
-    const next = routeCum.findIndex((d) => d > covered);
-    const ahead = next === -1 ? [] : activeRoute.coords.slice(next);
-    setFollowing(false);
-    setOverview({ coords: shownNavPos ? [shownNavPos, ...ahead] : ahead, key: Date.now() });
-  };
-  useEffect(() => {
-    if (!overview) return;
-    const t = window.setTimeout(() => setFollowing(true), OVERVIEW_MS);
-    return () => window.clearTimeout(t);
-  }, [overview]);
-  useEffect(() => {
-    if (following) setOverview(null);
-  }, [following]);
-
-  // Voice: once ~400 m before a turn, once just before it. Steps that only say
-  // "carry on" are skipped, so the distance counts on to the next real turn.
-  const spoken = useRef(new Set<string>());
-  useEffect(() => {
-    if (base !== 'nav' || !progress || !activeRoute || muted) return;
-    if (progress.arrived) {
-      if (!spoken.current.has('arrived')) {
-        spoken.current.add('arrived');
-        speak(PHRASES.arrived[lang], lang);
-      }
-      return;
-    }
-    const { index, distance: toTurn } = nextAction(activeRoute.steps, progress.stepIndex, progress.toManeuver);
-    const step = activeRoute.steps[index];
-    if (!step || index === 0 || !worthSaying(step)) return;
-    const far = `${index}-far`;
-    const near = `${index}-near`;
-    if (toTurn < 60 && !spoken.current.has(near)) {
-      spoken.current.add(near);
-      spoken.current.add(far);
-      // The arrival itself is said once, just above.
-      if (step.type !== 'arrive') speak(instruction(step, lang), lang);
-    } else if (toTurn < 400 && !spoken.current.has(far)) {
-      spoken.current.add(far);
-      speak(aheadPhrase(toTurn, step, lang), lang);
-    }
-  }, [base, progress, activeRoute, muted, lang]);
-
-  // --- ETA ---
-  // The free routing service doesn't know about traffic, so we adjust its
-  // estimate twice: for the usual Malaysian rush hours when the trip starts,
-  // and then by how fast the trip is actually going compared with the plan.
-  const tripRush = useRef(1);
-  const pace = useRef<{ t: number; covered: number } | null>(null);
-  const remainingTime = (() => {
-    if (!progress || !activeRoute) return null;
-    const planned = progress.remainingTime * tripRush.current;
-    if (simulate) return planned;
-    if (!pace.current) {
-      pace.current = { t: Date.now(), covered: progress.covered };
-      return planned;
-    }
-    const drivenM = progress.covered - pace.current.covered;
-    const elapsedS = (Date.now() - pace.current.t) / 1000;
-    const expectedS = (activeRoute.duration * tripRush.current * drivenM) / Math.max(1, activeRoute.distance);
-    // Trust the real pace only once there's enough of it (≥400 m and a minute), and more as the trip goes on.
-    if (drivenM < 400 || elapsedS < 60 || expectedS <= 0) return planned;
-    const ratio = Math.min(3, Math.max(0.6, elapsedS / expectedS));
-    const weight = Math.min(1, drivenM / 3000);
-    return planned * (1 + (ratio - 1) * weight);
-  })();
-
-  // Off the route for a few fixes in a row: get a new one from here.
-  const offRouteCount = useRef(0);
-  const lastReroute = useRef(0);
-  useEffect(() => {
-    if (base !== 'nav' || simulate || !progress || !destination || !realPos || rerouting) return;
-    offRouteCount.current = progress.offRoute ? offRouteCount.current + 1 : 0;
-    if (offRouteCount.current < 3 || Date.now() - lastReroute.current < 10000) return;
-    offRouteCount.current = 0;
-    lastReroute.current = Date.now();
-    setRerouting(true);
-    // Still on the way to the stop: the new route goes through it too.
-    const via = shownStop && distance(realPos, shownStop.coord) > AT_STOP_M ? shownStop : null;
-    getRoutes(realPos, destination.coord, undefined, via, false)
-      .then((list) => {
-        spoken.current.clear();
-        pace.current = null;
-        setActiveRoute(list[0]);
-        if (!via) setStop(null);
-        if (!muted) speak(PHRASES.rerouted[lang], lang);
-      })
-      .catch(() => {
-        // Keep the old route; try again on the next fixes.
-      })
-      .finally(() => setRerouting(false));
-  }, [base, simulate, progress, destination, shownStop, realPos, rerouting, muted, lang]);
-
-  // "Add a stop" while driving: a new route from here through the stop. If it
-  // can't be found, the trip carries on as it was.
-  const addStopWhileDriving = (place: Place) => {
-    const from = shownNavPos ?? origin;
-    if (!from || !destination) return;
-    setRerouting(true);
-    lastReroute.current = Date.now();
-    getRoutes(from, destination.coord, undefined, place, false)
-      .then((list) => {
-        spoken.current.clear();
-        pace.current = null;
-        setStop(place);
-        setActiveRoute(list[0]);
-        if (!muted) speak(PHRASES.stopAdded[lang], lang);
-      })
-      .catch((e: Error) => {
-        showToast(e.name === 'BusyError' ? 'Routes are busy. Try the stop again in a minute' : 'Couldn’t add that stop');
-      })
-      .finally(() => setRerouting(false));
-  };
-
-  // Keep the screen on while driving (also asked for in the Start tap, for iPhones).
-  useEffect(() => {
-    if (base !== 'nav') return;
-    keepScreenOn();
-    return letScreenSleep;
-  }, [base]);
-
-  // The Android app: keep GPS and voice going for the whole trip, even with the
-  // screen off or another app open. A demo drive has no GPS to keep.
-  const tripName = destination?.name;
-  useEffect(() => {
-    if (!isNativeApp || base !== 'nav' || simulate) return;
-    void OtwDrive.startTrip({ title: 'OTW is guiding your trip', text: tripName ? `To ${tripName}` : '' }).catch(() => {
-      // Android refused (location taken away, say): the trip still works while OTW is on screen.
-    });
-    return () => void OtwDrive.stopTrip().catch(() => {});
-  }, [base, simulate, tripName]);
-
   // --- Hazard reports: shared with every OTW driver nearby (no names). One that
   // couldn't be sent (offline) stays on this phone. ---
   const [now, setNow] = useState(() => Date.now());
@@ -670,6 +463,99 @@ export default function App() {
     const ids = new Set(shared.map((r) => r.id));
     return [...shared, ...reports.filter((r) => !ids.has(r.id) && lasts(r))];
   }, [sharedReports, reports, now]);
+
+  // --- The trip: the rules in lib/drive.ts, run by useDrive. The screens only show it. ---
+  const simulate = base === 'nav' && (FORCE_SIM || !realPos);
+  const drive = useDrive({
+    active: base === 'nav',
+    realPos,
+    simulate,
+    demoSpeed: DEMO_SPEEDS[demoSpeedIdx],
+    destination,
+    stop,
+    setStop,
+    muted,
+    lang,
+    reports: liveReports,
+  });
+  const { route: activeRoute, sim, progress, remainingTime, rerouting, hazardAhead, shownStop } = drive;
+  const navPos = drive.position;
+  const routeCum = drive.prepared?.cum ?? null;
+
+  // Direction of travel from GPS. Ignores the few-metre wobble GPS has when
+  // standing still (indoors it can jump around and spin the map).
+  const lastPos = useRef<LngLat | null>(null);
+  const lastMovedAt = useRef(0);
+  const [courseHeading, setCourseHeading] = useState<number | null>(null);
+  const accuracy = geo.fix?.accuracy ?? Infinity;
+  useEffect(() => {
+    if (!realPos || accuracy > 30) return;
+    const prev = lastPos.current;
+    if (!prev) {
+      lastPos.current = realPos;
+    } else if (distance(prev, realPos) > 12) {
+      setCourseHeading(bearing(prev, realPos));
+      lastPos.current = realPos;
+      lastMovedAt.current = Date.now();
+    }
+  }, [realPos, accuracy]);
+  const gpsHeading = geo.fix?.heading != null && (geo.fix.speed ?? 0) > 2 ? geo.fix.heading : courseHeading;
+  // Driving speed (≈9 km/h+), or GPS has seen us travel in the last few seconds.
+  const driving = simulate || (geo.fix?.speed ?? 0) > 2.5 || Date.now() - lastMovedAt.current < 5000;
+
+  // The phone's compass, for when we're standing still: turn the phone and the
+  // arrow and map turn with it. While driving it's ignored (compasses are
+  // unreliable inside a car), and the road/GPS direction is used instead.
+  const compass = useCompass(phase === 'app' && !simulate);
+
+  // Near the route: draw the car on the road and point the map along it.
+  const shownNavPos = progress?.onRoad?.coord ?? navPos;
+  const travelHeading = progress?.onRoad?.heading ?? (simulate ? (sim?.heading ?? null) : gpsHeading);
+  const navHeading = driving ? travelHeading : (compass ?? travelHeading);
+
+  // The camera follows the car until the user drags the map to look around.
+  const [following, setFollowing] = useState(true);
+  useEffect(() => {
+    if (base === 'nav') setFollowing(true);
+  }, [base]);
+
+  // "Whole route" button: zoom out to the rest of the trip, then back to the car
+  // by itself, unless the user starts moving the map around.
+  const [overview, setOverview] = useState<{ coords: LngLat[]; key: number } | null>(null);
+  const showOverview = () => {
+    if (!activeRoute || !routeCum) return;
+    const covered = progress?.covered ?? 0;
+    const next = routeCum.findIndex((d) => d > covered);
+    const ahead = next === -1 ? [] : activeRoute.coords.slice(next);
+    setFollowing(false);
+    setOverview({ coords: shownNavPos ? [shownNavPos, ...ahead] : ahead, key: Date.now() });
+  };
+  useEffect(() => {
+    if (!overview) return;
+    const t = window.setTimeout(() => setFollowing(true), OVERVIEW_MS);
+    return () => window.clearTimeout(t);
+  }, [overview]);
+  useEffect(() => {
+    if (following) setOverview(null);
+  }, [following]);
+
+  // "Add a stop" while driving: a new route from here through the stop. If it
+  // can't be found, the trip carries on as it was.
+  const addStopWhileDriving = (place: Place) => {
+    const from = shownNavPos ?? origin;
+    if (!from || !destination) return;
+    drive.addStop(place, from).catch((e: Error) => {
+      showToast(e.name === 'BusyError' ? 'Routes are busy. Try the stop again in a minute' : 'Couldn’t add that stop');
+    });
+  };
+
+  // Keep the screen on while driving (also asked for in the Start tap, for iPhones).
+  useEffect(() => {
+    if (base !== 'nav') return;
+    keepScreenOn();
+    return letScreenSleep;
+  }, [base]);
+
   const reportPos = base === 'nav' ? shownNavPos : realPos;
   const sendReport = (type: HazardType, note: string) => {
     if (!reportPos) return;
@@ -719,31 +605,6 @@ export default function App() {
         setAnswered((list) => list.filter((x) => x !== r.id));
       });
   };
-
-  // Reports on the road ahead: a chip from 1.5 km, and the voice once at ~600 m.
-  const routeCum = useMemo(() => (activeRoute ? cumulative(activeRoute.coords) : null), [activeRoute]);
-  const reportsOnRoute = useMemo(() => {
-    if (!activeRoute || !routeCum) return [];
-    return liveReports.flatMap((report) => {
-      const snap = snapToLine(report.coord, activeRoute.coords, routeCum);
-      return snap.offset < HAZARD_ON_ROUTE_M ? [{ report, along: snap.along }] : [];
-    });
-  }, [activeRoute, routeCum, liveReports]);
-  let hazardAhead: { report: HazardReport; distance: number } | null = null;
-  if (base === 'nav' && progress) {
-    for (const { report, along } of reportsOnRoute) {
-      const d = along - progress.covered;
-      if (d > 30 && d < HAZARD_SHOW_M && (!hazardAhead || d < hazardAhead.distance)) hazardAhead = { report, distance: d };
-    }
-  }
-  useEffect(() => {
-    if (!hazardAhead || muted || hazardAhead.distance > HAZARD_SPEAK_M) return;
-    const key = `hazard-${hazardAhead.report.id}`;
-    if (spoken.current.has(key)) return;
-    spoken.current.add(key);
-    // Queued behind any turn instruction instead of cutting it off.
-    speak(hazardPhrase(hazardAhead.report.type, hazardAhead.distance, lang), lang, { queue: true });
-  }, [hazardAhead, muted, lang]);
 
   // --- Sharing with your groups. A family group gets your area always and the
   // trip ETA while driving; a normal group gets the trip only if it was chosen

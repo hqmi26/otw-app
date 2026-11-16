@@ -1,60 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Route } from '../lib/api';
-import { cumulative, pointAlong, snapToLine, type LngLat } from '../lib/geo';
+import { prepareRoute, progressAt, type Progress } from '../lib/drive';
+import { cumulative, pointAlong, type LngLat } from '../lib/geo';
 
-export interface Progress {
-  /** Index into route.steps of the next manoeuvre. */
-  stepIndex: number;
-  /** Metres to that manoeuvre. */
-  toManeuver: number;
-  /** Metres left to the destination. */
-  remaining: number;
-  /** Seconds left, scaled from the route's estimate (no traffic). */
-  remainingTime: number;
-  /** Metres of the route already driven. */
-  covered: number;
-  offRoute: boolean;
-  arrived: boolean;
-  /**
-   * The car's spot on the route and the road's direction there, when GPS puts
-   * it close enough to trust. Lets the arrow sit on the road and keeps the map
-   * steady while GPS wobbles (e.g. standing still indoors).
-   */
-  onRoad: { coord: LngLat; heading: number } | null;
-}
+export type { Progress };
 
-const OFF_ROUTE_M = 45;
-const SNAP_M = 30;
-const ARRIVED_M = 25;
-/** Parked off the road at the destination still counts, but further than this is overshooting it. */
-const ARRIVED_NEAR_M = 150;
-
-/** Where the driver is on the route and what comes next. */
+/** Where the driver is on the route and what comes next (worked out in lib/drive.ts). */
 export function useNavProgress(route: Route | null, position: LngLat | null): Progress | null {
-  const prepared = useMemo(() => {
-    if (!route) return null;
-    const cum = cumulative(route.coords);
-    const stepAlong = route.steps.map((s) => snapToLine(s.location, route.coords, cum).along);
-    return { cum, stepAlong, total: cum[cum.length - 1] };
-  }, [route]);
-
-  return useMemo(() => {
-    if (!route || !prepared || !position) return null;
-    const snap = snapToLine(position, route.coords, prepared.cum);
-    let next = prepared.stepAlong.findIndex((a, i) => i > 0 && a > snap.along + 8);
-    if (next === -1) next = route.steps.length - 1;
-    const remaining = Math.max(0, prepared.total - snap.along);
-    return {
-      stepIndex: next,
-      toManeuver: Math.max(0, prepared.stepAlong[next] - snap.along),
-      remaining,
-      remainingTime: route.duration * (remaining / Math.max(1, prepared.total)),
-      covered: snap.along,
-      offRoute: snap.offset > OFF_ROUTE_M,
-      arrived: remaining < ARRIVED_M && snap.offset < ARRIVED_NEAR_M,
-      onRoad: snap.offset <= SNAP_M ? pointAlong(route.coords, prepared.cum, snap.along) : null,
-    };
-  }, [route, prepared, position]);
+  const prepared = useMemo(() => (route ? prepareRoute(route) : null), [route]);
+  return useMemo(
+    () => (route && prepared && position ? progressAt(route, prepared, position) : null),
+    [route, prepared, position],
+  );
 }
 
 /**

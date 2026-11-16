@@ -12,10 +12,16 @@ a fix in `src/` fixes both.
 | `functions/api/_middleware.ts` | Lets the app talk to OTW's server |
 | `assets/` | The source pictures for the app icon and splash screen |
 | `android/.../Voice.java` | Speaks directions with the phone's own voice, and lowers music while it does |
-| `android/.../DriveService.java` | Runs during a trip, so GPS and voice carry on with the screen off or another app open. Shows the "OTW is guiding your trip" notification |
+| `android/.../DriveService.java` | Runs during a trip, so GPS and voice carry on with the screen off or another app open. Its notification shows the next turn and the arrival time |
 | `android/.../OtwDrivePlugin.java` | How the pages ask Android for those two things. The pages call it `OtwDrive` (`src/lib/native.ts`) |
 
 The three Java files are in `android/app/src/main/java/com/otwapp/malaysia/`.
+
+The drive itself (where the car is on the route, what to say and when, the time
+left, when to find a new route, hazards ahead) is in `src/lib/drive.ts`, plain
+functions with no screen code. `src/hooks/useDrive.ts` runs them during a trip,
+and `tripSummary` gives the next turn and time left in a few fields: the trip
+notification uses it now, and the Android Auto screen will use it later.
 
 The app's pages are stored inside it, so it opens without signal and doesn't need
 an update from Google Play for every server change. Page changes do need a new
@@ -77,7 +83,7 @@ has been tried on a real drive yet**. All of it used the practice server.
 | Trip carries on with another app open | Not tested | Works: GPS fixes kept coming and a line was spoken |
 | Ending a trip stops the service | Works | Works |
 | Accounts and groups (14 Nov, after PR #7): guest account, start a group, invite link | Works. The link carries the server's address, not the app's own | Not tested |
-| Google sign-in (Android's own account picker) | Button shows; Android answers. The emulator has no Google account, so it stops at a clear message | Not tried yet |
+| Google sign-in (Android's own account picker) | Button shows; Android answers. The emulator has no Google account, so it stops at a clear message | Not tried. **Works on the Tab S11 Ultra** (14 Nov, against the preview) |
 | Refusing location | Works: shows the phone's Settings steps, and recovers after allowing | Not tested |
 | Send feedback | Works, tested on the practice database | Not tested |
 | Phone's Back button | Works: goes back a screen, and leaves from Home | Not tested |
@@ -127,12 +133,12 @@ Testing notes:
    at most.
 3. **The start line is cut off.** When the first turn is close, "In 50 metres…"
    interrupts "Jom! Let's go". The website does the same.
-4. **Finish Google sign-in in the app.** `OtwGooglePlugin.java` uses Android's
-   own account picker. Google only answers an app it knows, so Google Cloud
-   project otw-app-514615 needs an Android client for `com.otwapp.malaysia` with
-   the SHA-1 of each key the app is signed with (this PC's debug key now, the
-   Play key later; `gradlew signingReport` prints it). The server it talks to also
-   needs `GOOGLE_CLIENT_ID`, which the branch preview doesn't have yet.
+4. **Google sign-in for Play builds.** It works with this PC's test key. Google
+   only answers an app it knows, so each key the app is signed with needs its own
+   Android client in Google Cloud project otw-app-514615, for `com.otwapp.malaysia`
+   with that key's SHA-1 (`gradlew signingReport` prints it). The Play upload key
+   and Play's app-signing key will each need one. The server the app talks to
+   needs `GOOGLE_CLIENT_ID` (set on Cloudflare Production and Preview).
 5. **Invite links open the website, not the app.** Someone with the app who taps a
    family link joins in their browser. Opening the app needs Android App Links.
 6. **Android's share menu.** `@capacitor/share` would let Copy link open the

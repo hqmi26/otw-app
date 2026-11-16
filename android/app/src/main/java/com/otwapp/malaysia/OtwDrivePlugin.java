@@ -83,6 +83,7 @@ public class OtwDrivePlugin extends Plugin {
 
     @PluginMethod
     public void startTrip(PluginCall call) {
+        DriveService.forgetWords();
         boolean needsAsking =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !askedForNotifications &&
@@ -122,6 +123,12 @@ public class OtwDrivePlugin extends Plugin {
         } catch (RuntimeException e) {
             call.reject("Android wouldn't start the trip service", e);
         }
+    }
+
+    @PluginMethod
+    public void updateTrip(PluginCall call) {
+        DriveService.update(call.getString("title"), call.getString("text"));
+        call.resolve();
     }
 
     @PluginMethod
